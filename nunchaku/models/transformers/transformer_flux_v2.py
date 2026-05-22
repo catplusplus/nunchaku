@@ -413,9 +413,20 @@ class NunchakuFluxTransformer2DModelV2(FluxTransformer2DModel, NunchakuModelLoad
         rank = quantization_config.get("rank", 32)
         transformer = transformer.to(torch_dtype)
 
-        precision = get_precision()
-        if precision == "fp4":
-            precision = "nvfp4"
+        if "weight" in quantization_config and "dtype" in quantization_config["weight"]:
+            weight_dtype = quantization_config["weight"]["dtype"]
+            if weight_dtype == "int4":
+                precision = "int4"
+            elif "fp4" in weight_dtype:
+                precision = "nvfp4"
+            else:
+                precision = get_precision()
+                if precision == "fp4":
+                    precision = "nvfp4"
+        else:
+            precision = get_precision()
+            if precision == "fp4":
+                precision = "nvfp4"
         transformer._patch_model(precision=precision, rank=rank)
 
         transformer = transformer.to_empty(device=device)

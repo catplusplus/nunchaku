@@ -252,6 +252,16 @@ class SVDQW4A4Linear(nn.Module):
                 quantized_x.shape[0], self.out_features, dtype=self.proj_up.dtype, device=quantized_x.device
             )
 
+        wgt_logical = None
+        wscales_logical = None
+        if self.precision == "nvfp4" and quantized_x.device.type == "cuda" and torch.cuda.get_device_capability(quantized_x.device) < (12, 0):
+            if not hasattr(self, "qweight_logical") or self.qweight_logical is None:
+                from ..ops.triton.unpack import unpack_w4a4_weights, unpack_w4a4_scales
+                self.qweight_logical = unpack_w4a4_weights(self.qweight, self.in_features, self.out_features)
+                self.wscales_logical = unpack_w4a4_scales(self.wscales, self.in_features, self.out_features)
+            wgt_logical = self.qweight_logical
+            wscales_logical = self.wscales_logical
+
         svdq_gemm_w4a4_cuda(
             act=quantized_x,
             wgt=self.qweight,
@@ -265,6 +275,8 @@ class SVDQW4A4Linear(nn.Module):
             alpha=self.wtscale,
             wcscales=self.wcscales,
             act_unsigned=self.act_unsigned,
+            wgt_logical=wgt_logical,
+            wscales_logical=wscales_logical,
         )
         return output
 
