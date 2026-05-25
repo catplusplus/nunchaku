@@ -105,18 +105,12 @@ class NunchakuZImageFusedModule(nn.Module):
             pad_size=256,
         )
         
-        wgt_logical = None
-        wscales_logical = None
-        if self.qkv_precision == "nvfp4" and quantized_x.device.type == "cuda" and torch.cuda.get_device_capability(quantized_x.device) < (12, 0):
-            if not hasattr(self, "qweight_logical") or self.qweight_logical is None:
-                from nunchaku.ops.triton.unpack import unpack_w4a4_weights, unpack_w4a4_scales
-                K = self.qkv_qweight.shape[1] * 2
-                N = self.qkv_out_features
-                self.qweight_logical = unpack_w4a4_weights(self.qkv_qweight, K, N)
-                self.wscales_logical = unpack_w4a4_scales(self.qkv_wscales, K, N)
-            wgt_logical = self.qweight_logical
-            wscales_logical = self.wscales_logical
-
+        # See ``packages/nunchaku/nunchaku/models/linear.py`` for the rationale:
+        # the Triton FP4 path in ``svdq_gemm_w4a4_cuda`` consumes the packed
+        # ``qkv_qweight`` / ``qkv_wscales`` directly via ``tl.dot_scaled`` after
+        # an in-place byte-level repack. We deliberately do not materialize a
+        # ~315 MiB FP32 ``qweight_logical`` per attention block here. With 34
+        # attention blocks in Z-Image-Turbo that alone reclaims ~10 GB of UMA.
         output = torch.empty(batch_size * seq_len, self.qkv_out_features, dtype=x.dtype, device=x.device)
         svdq_gemm_w4a4_cuda(
             act=quantized_x,
@@ -134,8 +128,6 @@ class NunchakuZImageFusedModule(nn.Module):
             norm_k=self.norm_k_weight,
             rotary_emb=freqs_cis,
             act_unsigned=self.qkv_act_unsigned,
-            wgt_logical=wgt_logical,
-            wscales_logical=wscales_logical,
         )
 
         output = output.view(batch_size, seq_len, -1)

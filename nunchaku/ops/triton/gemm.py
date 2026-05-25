@@ -281,17 +281,40 @@ def gemm_w4a4_fp4_triton(
     )
     
     if use_triton:
-        # 1. Unpack/cache packed weights and scales if needed
-        if not hasattr(wgt, "_packed_cache") or wgt._packed_cache is None:
+        # 1. One-shot byte-level repack from Nunchaku's MMA-fragment layout
+        # into the (N, K/2) packed-FP4 / (K/16, N) FP8 layouts that
+        # ``tl.dot_scaled(..., "e2m1", ..., "e2m1", ...)`` expects.
+        #
+        # We **replace the storage of the Parameter in place** with the
+        # repacked tensor and drop the original. The repacked tensor has the
+        # *same number of bytes* as the original (packed FP4 -> packed FP4,
+        # FP8 scales -> FP8 scales), so the model's steady-state weight
+        # footprint stays at 1x the FP4 weight bytes (~3 GB for
+        # Z-Image-Turbo) instead of 2x (when we kept ``_packed_cache`` as a
+        # sibling buffer) or 9x (when ``linear.py`` also unpacked to FP32 on
+        # the side, which used to add ~24 GB on top).
+        if not getattr(wgt, "_packed_repacked", False):
             from .unpack import unpack_w4a4_weights_packed
-            wgt._packed_cache = unpack_w4a4_weights_packed(wgt, K, N)
+            repacked = unpack_w4a4_weights_packed(wgt, K, N)
+            # Re-bind ``wgt.data`` to the repacked storage. ``wgt`` is an
+            # ``nn.Parameter`` of dtype ``int8`` shape (N, K/2); the repacked
+            # tensor is dtype ``uint8`` shape (N, K/2). Reinterpret as
+            # int8 so the Parameter's declared dtype is preserved. After the
+            # assignment, the old (fragment-permuted) storage drops to refcount
+            # 0 and the CUDA caching allocator can return it to the pool.
+            wgt.data = repacked.view(torch.int8)
+            wgt._packed_repacked = True
+        wgt_packed = wgt.data.view(torch.uint8)
             
-        if not hasattr(wscales, "_fp8_cache") or wscales._fp8_cache is None:
+        if not getattr(wscales, "_fp8_repacked", False):
             from .unpack import unpack_w4a4_scales_fp8
-            wscales._fp8_cache = unpack_w4a4_scales_fp8(wscales, K, N)
-            
-        wgt_packed = wgt._packed_cache
-        scale_b = wscales._fp8_cache
+            repacked = unpack_w4a4_scales_fp8(wscales, K, N)
+            assert repacked.shape == wscales.shape, (
+                f"wscales shape mismatch after repack: {wscales.shape} vs {repacked.shape}"
+            )
+            wscales.data = repacked
+            wscales._fp8_repacked = True
+        scale_b = wscales.data
         
         # 2. Decode and convert activation scales to float8_e4m3fn
         assert ascales is not None

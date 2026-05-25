@@ -739,3 +739,115 @@ quantization noise). Image-quality regression harness:
 [`packages/nunchaku/scratch/img_quality.py`](scratch/img_quality.py).
 
 All 100 tests in [`tests/kernels/`](tests/kernels/) pass after the fix.
+
+---
+
+## 11. 2026-05-24 Triton-FP4 weight-unpack VRAM bloat postmortem
+
+This section documents a follow-up regression that the §10 fix did not catch:
+even though FP4 inference produced correct images, the Triton path silently
+materialized a **second, FP32-typed copy of every quantized linear's weight**
+on first forward pass, and a third packed-FP4 copy ("``_packed_cache``") that
+was a duplicate of the on-disk parameter. The combination roughly **9x'd the
+transformer's VRAM/UMA footprint** on Thor sm_110.
+
+### 11.1 Symptom
+
+On NVIDIA Thor (sm_110, UMA) running Z-Image-Turbo NVFP4 via
+[`src/imagegen/imagegen_zimage_turbo.sh`](../../src/imagegen/imagegen_zimage_turbo.sh):
+
+* Idle (post-load) ``torch.cuda.memory_allocated()`` = **12 GB**.
+* After one image generation, allocated stayed at **41 GB** (28 GB of weight
+  duplication never freed); ``VmPeak`` of the process hit **86 GB**.
+* The 28 GB delta survived ``torch.cuda.empty_cache()`` because the
+  duplicates were live ``Parameter`` attributes, not allocator slack.
+
+The
+[`torch.cuda.memory_snapshot()`](https://pytorch.org/docs/stable/generated/torch.cuda.memory_snapshot.html)
+walk surfaced **34 tensors each** of shape ``(20480, 3840) FP32`` (=0.315 GB
+each), ``(11520, 3840) FP32`` (=0.177 GB), ``(3840, 10240) FP32`` (=0.157 GB),
+``(3840, 3840) FP32`` (=0.059 GB), and ``(240, 20480) FP32`` (=0.020 GB) -
+exactly one set per Z-Image-Turbo block, matching the
+``[N, K]`` and ``[K/16, N]`` shapes of unpacked weight / weight-scale tensors.
+
+### 11.2 Root causes
+
+Three independent code paths each held a redundant materialization of the FP4
+weight:
+
+1. **``SVDQW4A4Linear.forward_quant`** in
+   [`packages/nunchaku/nunchaku/models/linear.py`](nunchaku/models/linear.py:257)
+   unconditionally pre-computed and **cached as ``self.qweight_logical``** the
+   full ``unpack_w4a4_weights(..., torch.float32)`` tensor on every nvfp4
+   linear when ``capability < (12, 0)``. The cache was keyed by attribute, so
+   it survived for the whole module lifetime - one FP32 weight per linear
+   layer, every forward pass.
+
+2. **``NunchakuZImageAttention.forward``** in
+   [`packages/nunchaku/nunchaku/models/transformers/transformer_zimage.py`](nunchaku/models/transformers/transformer_zimage.py:108)
+   had a *separate* copy of the same code, with the same ``self.qweight_logical``
+   attribute cache, this time for the fused-QKV linear (``qkv_qweight`` shape
+   ``(N=20480, K/2=1920)``, the dominant size class).
+
+3. **``gemm_w4a4_fp4_triton``** in
+   [`packages/nunchaku/nunchaku/ops/triton/gemm.py`](nunchaku/ops/triton/gemm.py:285-291)
+   maintained ``wgt._packed_cache`` (a freshly-allocated copy of the FP4
+   bytes in the Triton-friendly fragment-undo layout) and
+   ``wscales._fp8_cache`` alongside the original ``wgt`` / ``wscales``
+   parameters - a 2x duplication of the FP4 storage that the Triton kernel
+   then actually consumed, with the original (Nunchaku fragment-permuted)
+   layout left behind unused.
+
+Path (3) was a single ~3 GB duplication. Paths (1)+(2) together produced
+~26 GB of pure FP32-from-FP4-codebook waste. None of them were necessary on
+the Triton hot path - the Triton kernel reads packed FP4 bytes and FP8
+scales **directly** via ``tl.dot_scaled(..., "e2m1", ..., "e2m1", ...)``,
+no FP32 unpack required.
+
+### 11.3 Why none of this was caught by the §10 tests
+
+The §10 fix only validated *correctness* of the FP4 path on a single image
+prompt. It did not measure post-inference memory state. The new
+[`src/imagegen/ImageEditServer.py`](../../src/imagegen/ImageEditServer.py)
+endpoint ``GET /v1/memory_stats`` (added during this postmortem) returns
+both the top allocator-snapshot block sizes and a grouped object-walk over
+live ``torch.Tensor`` instances, which is what surfaced the duplicated
+weight matrices in seconds.
+
+### 11.4 Fixes
+
+* **Removed** the ``qweight_logical`` / ``wscales_logical`` materialization in
+  [`linear.py:255-263`](nunchaku/models/linear.py:255) and in
+  [`transformer_zimage.py:108-118`](nunchaku/models/transformers/transformer_zimage.py:108).
+  The corresponding ``wgt_logical=`` / ``wscales_logical=`` kwargs on
+  ``svdq_gemm_w4a4_cuda(...)`` were also dropped at the call sites (the
+  Python wrapper signature retains them as opt-in for the eager debug
+  fallback, which Z-Image-Turbo shapes never hit because they are all
+  multiples of 64).
+* **Replaced** the ``wgt._packed_cache`` / ``wscales._fp8_cache`` sibling
+  buffers with **in-place storage swaps** on the ``nn.Parameter`` objects
+  themselves
+  ([`gemm.py:285-322`](nunchaku/ops/triton/gemm.py:285)). The repacker
+  produces the same number of bytes as the original (packed FP4 -> packed FP4,
+  FP8 scales -> FP8 scales), so we now hold exactly **one copy of each FP4
+  weight** in HBM/UMA after first forward, gated by a ``_packed_repacked``
+  / ``_fp8_repacked`` boolean attribute.
+
+### 11.5 Effect
+
+End-to-end Z-Image-Turbo, 8 denoise steps, 512x512:
+
+| run                            | post-load alloc | post-image alloc | VmPeak |
+|---|---:|---:|---:|
+| FP4-Triton **before**          | 12 GB           | **41 GB**        | **86 GB** |
+| FP4-Triton **after weight-fix**| 12 GB           | **12.3 GB**      | **52 GB** |
+
+After the fix, allocated memory is **stable across iterations** (12.3 GB at
+512x512, 12.3 GB at 1024x1024 base, with a transient peak of ~15 GB during
+a 1024x1024 denoise step that the CUDA caching allocator releases back to
+the pool). Image quality is unchanged - the same prompt produces the same
+high-quality cat-on-sofa output as before.
+
+The Triton FP4 kernel now consumes the packed FP4 weights via
+``tl.dot_scaled(..., "e2m1", ...)`` directly, with no FP32 or FP16 unpack
+anywhere on the hot path. This is what the original §9 plan called for.

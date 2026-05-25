@@ -175,6 +175,68 @@ async def wake_up_endpoint():
 async def is_sleeping_endpoint():
     return {"is_sleeping": is_sleeping_flag}
 
+
+@app.get("/v1/memory_stats")
+async def memory_stats_endpoint():
+    """Lightweight introspection endpoint that returns PyTorch's CUDA allocator
+    snapshot. Used to diagnose VRAM/UMA bloat without restarting the server."""
+    stats = {}
+    if torch.cuda.is_available():
+        stats["allocated_gb"] = torch.cuda.memory_allocated() / 1e9
+        stats["reserved_gb"] = torch.cuda.memory_reserved() / 1e9
+        stats["max_allocated_gb"] = torch.cuda.max_memory_allocated() / 1e9
+        stats["max_reserved_gb"] = torch.cuda.max_memory_reserved() / 1e9
+        # Top allocations by size from the allocator snapshot (>=64 MiB)
+        try:
+            snap = torch.cuda.memory_snapshot()
+            blocks = []
+            for seg in snap:
+                for b in seg.get("blocks", []):
+                    if b.get("state") == "active_allocated" and b.get("size", 0) >= 64 * 1024 * 1024:
+                        blocks.append(b["size"])
+            blocks.sort(reverse=True)
+            stats["large_active_blocks_gb"] = [round(s / 1e9, 3) for s in blocks[:20]]
+            stats["large_active_blocks_total_gb"] = round(sum(blocks) / 1e9, 3)
+            stats["large_active_blocks_count"] = len(blocks)
+        except Exception as e:
+            stats["snapshot_error"] = str(e)
+        # Walk Python objects to find big tensors and group them
+        try:
+            import gc as _gc
+            seen = set()
+            big = []
+            for obj in _gc.get_objects():
+                try:
+                    if isinstance(obj, torch.Tensor) and obj.is_cuda:
+                        ptr = obj.data_ptr()
+                        if ptr in seen or ptr == 0:
+                            continue
+                        seen.add(ptr)
+                        sz = obj.element_size() * obj.numel()
+                        if sz >= 16 * 1024 * 1024:
+                            big.append((sz, tuple(obj.shape), str(obj.dtype)))
+                except Exception:
+                    continue
+            big.sort(reverse=True)
+            # Group by (shape, dtype)
+            from collections import Counter
+            grouped = Counter((shape, dtype) for _, shape, dtype in big)
+            stats["big_tensor_groups"] = [
+                {"shape": list(shape), "dtype": dtype, "count": cnt,
+                 "size_gb_each": round(
+                     (1 if shape == () else (lambda l: __import__('functools').reduce(lambda a, b: a*b, l, 1))(shape)) * (
+                         8 if 'int64' in dtype or 'float64' in dtype else
+                         4 if 'int32' in dtype or 'float32' in dtype else
+                         2 if 'bfloat16' in dtype or 'float16' in dtype else 1
+                     ) / 1e9, 4)}
+                for (shape, dtype), cnt in grouped.most_common(30)
+            ]
+            stats["big_tensor_count"] = len(big)
+            stats["big_tensor_total_gb"] = round(sum(s for s, _, _ in big) / 1e9, 3)
+        except Exception as e:
+            stats["walk_error"] = str(e)
+    return stats
+
 @app.post("/v1/images/edits")
 async def edit_image(
     image: Union[List[UploadFile], UploadFile] = File(...),
